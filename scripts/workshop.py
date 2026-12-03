@@ -25,6 +25,8 @@ ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'artifacts'
 RDS_CA_BUNDLE = os.environ.get('RDS_CA_BUNDLE', '/opt/rds/global-bundle.pem')
 
+import webapp_ops
+
 NSRL_FILES = ['manifest.json', 'mfg.csv', 'os.csv', 'pkg.csv', 'file.csv']
 
 
@@ -35,7 +37,7 @@ def validate(values):
         raise ValueError('STORAGE_GB must be between 20 and 100 GiB')
     if values['DB_INSTANCE_CLASS'] not in ['db.t3.micro', 'db.t3.small', 'db.t3.medium']:
         raise ValueError('Unsupported DB_INSTANCE_CLASS')
-    for key, prefix in [('VPC_ID', 'vpc-'), ('JENKINS_SECURITY_GROUP_ID', 'sg-')]:
+    for key, prefix in [('VPC_ID', 'vpc-'), ('WEBAPP_SUBNET_ID', 'subnet-'), ('JENKINS_SECURITY_GROUP_ID', 'sg-')]:
         if not re.fullmatch(prefix + r'[0-9a-f]{8,17}', values[key]):
             raise ValueError('Invalid ' + key)
     if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._-]{0,254}', values['DB_SUBNET_GROUP']):
@@ -138,7 +140,7 @@ def preflight():
 def deploy():
     p = os.environ
     multi_az = 'true' if str(p.get('MULTI_AZ', 'true')).lower() == 'true' else 'false'
-    template_path = ROOT / 'infra' / 'mysql-rds.yaml'
+    template_path = ROOT / 'infra' / 'cloud-webapp.yaml'
     args = [
         'aws', 'cloudformation', 'deploy',
         '--region', aws_session().region_name,
@@ -151,6 +153,7 @@ def deploy():
         f"DBInstanceClass={p['DB_INSTANCE_CLASS']}",
         f"MultiAZ={multi_az}",
         f"VpcId={p['VPC_ID']}",
+        f"WebAppSubnetId={p['WEBAPP_SUBNET_ID']}",
         f"DBSubnetGroupName={p['DB_SUBNET_GROUP']}",
         f"JenkinsSecurityGroupId={p['JENKINS_SECURITY_GROUP_ID']}",
     ]
@@ -194,6 +197,16 @@ def publish():
             Metadata={'sha256': fsha, 'source-commit': commit},
         )
         objects[fname] = {'key': fkey, 'version_id': res['VersionId'], 'sha256': fsha}
+
+    bundle_path = webapp_ops.package_webapp_bundle(ROOT, OUT)
+    bundle_sha = sha256_file(bundle_path)
+    bundle_key = f'{prefix}/webapp-bundle.tar.gz'
+    res = s3.put_object(
+        Bucket=bucket, Key=bundle_key, Body=bundle_path.read_bytes(),
+        ServerSideEncryption='AES256', ContentType='application/gzip',
+        Metadata={'sha256': bundle_sha, 'source-commit': commit},
+    )
+    objects['webapp-bundle.tar.gz'] = {'key': bundle_key, 'version_id': res['VersionId'], 'sha256': bundle_sha}
 
     save_artifact('s3-release.json', {
         'bucket': bucket,
@@ -426,6 +439,16 @@ def failover_dr():
         finally:
             conn.close()
 
+        webapp_after = None
+        if out.get('WebAppPrivateIp'):
+            base_url = f"http://{out['WebAppPrivateIp']}:8080"
+            for _ in range(12):
+                try:
+                    webapp_after = webapp_ops.http_json(f'{base_url}/api/stats')
+                    if webapp_after.get('counts', {}).get('files') == 10000:
+                        break
+                except Exception:
+                    time.sleep(10)
         report['failover_test'] = {
             'status': 'PASS',
             'elapsed_seconds': elapsed,
@@ -433,6 +456,8 @@ def failover_dr():
             'secondary_az_after': after.get('SecondaryAvailabilityZone'),
             'tls_after_failover': post_failover['tls'],
             'counts_after_failover': post_failover['counts'],
+            'webapp_reconnected': bool(webapp_after and webapp_after.get('counts', {}).get('files') == 10000),
+            'webapp_primary_az_after': (webapp_after or {}).get('rds_topology', {}).get('primary_az'),
         }
         print(f"Multi-AZ failover PASS in {elapsed}s: primary moved {before['AvailabilityZone']} -> {after['AvailabilityZone']}.")
     else:
@@ -505,9 +530,32 @@ def failover_dr():
     print(f"Saved DR & failover verification report privately to s3://{out['ScriptsBucketName']}/{key}")
 
 
+
+
+def deploy_webapp():
+    out = stack_outputs()
+    release = json.loads((OUT / 's3-release.json').read_text())
+    webapp_ops.deploy_webapp_ssm(aws_session(), out, release)
+
+
+def verify_webapp():
+    out = stack_outputs()
+    release = json.loads((OUT / 's3-release.json').read_text())
+    result = webapp_ops.verify_webapp_endpoints(out, release)
+    save_artifact('webapp-verification.json', result)
+    print(json.dumps({
+        'status': 'PASS',
+        'app_host': result['health']['app_host'],
+        'tls': result['health']['tls'],
+        'primary_az': result['stats']['rds_topology'].get('primary_az'),
+        'secondary_az': result['stats']['rds_topology'].get('secondary_az'),
+        'md5_matches': result['sample_md5_api']['total_matches'],
+    }, indent=2))
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
-    parser.add_argument('stage', choices=['preflight', 'deploy', 'publish', 'download', 'load', 'verify', 'failover_dr'])
+    parser.add_argument('stage', choices=['preflight', 'deploy', 'publish', 'download', 'load', 'verify', 'deploy_webapp', 'verify_webapp', 'failover_dr'])
     args = parser.parse_args()
     try:
         globals()[args.stage]()

@@ -4,19 +4,19 @@
     {
       "label": "1 Open private Cloud Jenkins",
       "type": "shell",
-      "command": "aws ssm start-session --region ${input:awsRegion} --target ${input:jenkinsInstanceId} --document-name AWS-StartPortForwardingSession --parameters '{\"portNumber\":[\"8080\"],\"localPortNumber\":[\"18088\"]}'",
+      "command": "aws ssm start-session --region ${input:awsRegion} --target ${input:jenkinsInstanceId} --document-name AWS-StartPortForwardingSession --parameters portNumber=8080,localPortNumber=18088",
       "problemMatcher": []
     },
     {
       "label": "2 Open private EC2 NSRL Web App",
       "type": "shell",
-      "command": "aws ssm start-session --region ${input:awsRegion} --target ${input:webAppInstanceId} --document-name AWS-StartPortForwardingSession --parameters '{\"portNumber\":[\"8080\"],\"localPortNumber\":[\"18090\"]}'",
+      "command": "aws ssm start-session --region ${input:awsRegion} --target ${input:webAppInstanceId} --document-name AWS-StartPortForwardingSession --parameters portNumber=8080,localPortNumber=18090",
       "problemMatcher": []
     },
     {
       "label": "3 Open private RDS MySQL tunnel",
       "type": "shell",
-      "command": "aws ssm start-session --region ${input:awsRegion} --target ${input:jenkinsInstanceId} --document-name AWS-StartPortForwardingSessionToRemoteHost --parameters '{\"host\":[\"${input:dbEndpoint}\"],\"portNumber\":[\"3306\"],\"localPortNumber\":[\"13306\"]}'",
+      "command": "aws ssm start-session --region ${input:awsRegion} --target ${input:jenkinsInstanceId} --document-name AWS-StartPortForwardingSessionToRemoteHost --parameters host=${input:dbEndpoint},portNumber=3306,localPortNumber=13306",
       "problemMatcher": []
     },
     {
