@@ -1,0 +1,164 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Private Amazon RDS MySQL 8.4 Multi-AZ database, versioned S3 release bucket, AWS Secrets Manager admin secret, and AL2023 EC2 Python Web App Server.
+
+Parameters:
+  DBName:
+    Type: String
+    Default: jj_nsrl
+  AllocatedStorage:
+    Type: Number
+    Default: 20
+    MinValue: 20
+    MaxValue: 100
+  DBInstanceClass:
+    Type: String
+    Default: db.t3.micro
+  MultiAZ:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  WebAppSubnetId:
+    Type: AWS::EC2::Subnet::Id
+  DBSubnetGroupName:
+    Type: String
+  JenkinsSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+  LabInstanceProfileName:
+    Type: String
+    Default: LabInstanceProfile
+  WebAppAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+Conditions:
+  EnableMultiAZ: !Equals [!Ref MultiAZ, 'true']
+
+Resources:
+  ScriptsBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  AdminSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: Master admin credentials for NSRL MySQL 8.4 Multi-AZ database
+      GenerateSecretString:
+        SecretStringTemplate: '{"username":"admin"}'
+        GenerateStringKey: password
+        PasswordLength: 24
+        ExcludePunctuation: true
+
+  WebAppSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Private-access EC2 Python Web App SG (zero public inbound ports; accessed via SSM)
+      VpcId: !Ref VpcId
+
+  DBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow MySQL 3306 only from Jenkins host and EC2 Web App Server
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3306
+          ToPort: 3306
+          SourceSecurityGroupId: !Ref JenkinsSecurityGroupId
+        - IpProtocol: tcp
+          FromPort: 3306
+          ToPort: 3306
+          SourceSecurityGroupId: !Ref WebAppSecurityGroup
+
+  MySQLParameterGroup:
+    Type: AWS::RDS::DBParameterGroup
+    Properties:
+      Description: Enforce TLS/SSL on Amazon RDS MySQL 8.4
+      Family: mysql8.4
+      Parameters:
+        require_secure_transport: 'ON'
+
+  Database:
+    Type: AWS::RDS::DBInstance
+    Properties:
+      Engine: mysql
+      EngineVersion: '8.4'
+      DBInstanceClass: !Ref DBInstanceClass
+      AllocatedStorage: !Ref AllocatedStorage
+      StorageType: gp3
+      StorageEncrypted: true
+      MultiAZ: !If [EnableMultiAZ, true, false]
+      PubliclyAccessible: false
+      DBName: !Ref DBName
+      MasterUsername: admin
+      MasterUserPassword: !Sub '{{resolve:secretsmanager:${AdminSecret}:SecretString:password}}'
+      DBSubnetGroupName: !Ref DBSubnetGroupName
+      DBParameterGroupName: !Ref MySQLParameterGroup
+      VPCSecurityGroups:
+        - !Ref DBSecurityGroup
+      BackupRetentionPeriod: 1
+      DeletionProtection: false
+
+  WebAppLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/nsrl/mysql/${AWS::StackName}/webapp'
+      RetentionInDays: 7
+
+  WebAppInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: t3.micro
+      ImageId: !Ref WebAppAmiId
+      IamInstanceProfile: !Ref LabInstanceProfileName
+      NetworkInterfaces:
+        - AssociatePublicIpAddress: true
+          DeviceIndex: '0'
+          SubnetId: !Ref WebAppSubnetId
+          GroupSet:
+            - !Ref WebAppSecurityGroup
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euxo pipefail
+          dnf install -y python3 python3-pip unzip
+          pip3 install --no-cache-dir flask gunicorn boto3 pymysql cryptography
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-webapp'
+
+Outputs:
+  DBIdentifier:
+    Value: !Ref Database
+  DBEndpoint:
+    Value: !GetAtt Database.Endpoint.Address
+  DBName:
+    Value: !Ref DBName
+  AdminSecretArn:
+    Value: !Ref AdminSecret
+  ScriptsBucketName:
+    Value: !Ref ScriptsBucket
+  WebAppInstanceId:
+    Value: !Ref WebAppInstance
+  WebAppPrivateIp:
+    Value: !GetAtt WebAppInstance.PrivateIp
+  WebAppSecurityGroupId:
+    Value: !Ref WebAppSecurityGroup
+  DBSecurityGroupId:
+    Value: !Ref DBSecurityGroup
+  WebAppLogGroupName:
+    Value: !Ref WebAppLogGroup
